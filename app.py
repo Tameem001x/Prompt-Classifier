@@ -12,7 +12,13 @@ import numpy as np
 import torch
 from datasets import DatasetDict
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support, confusion_matrix
-from transformers import AutoModelForSequenceClassification, AutoTokenizer, Trainer
+from transformers import (
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+    Trainer,
+    TrainingArguments,
+    DataCollatorWithPadding,
+)
 
 from load_aegis_dataset import load_aegis_dataset
 
@@ -48,7 +54,8 @@ def load_model_and_data(model_dir: str):
     print(f"Test samples: {len(test_dataset)}")
     
     def tokenize(batch):
-        return tokenizer(batch['prompt'], truncation=True, padding='max_length', max_length=512)
+        # Use dynamic padding - DataCollatorWithPadding will handle padding efficiently
+        return tokenizer(batch['prompt'], truncation=True, max_length=512)
     
     test_tokenized = test_dataset.map(tokenize, batched=True, remove_columns=['prompt'])
     test_tokenized = test_tokenized.rename_column('prompt_label', 'labels')
@@ -70,7 +77,26 @@ def load_model_and_data(model_dir: str):
             'confusion_matrix': cm.tolist()
         }
     
-    trainer = Trainer(model=model, tokenizer=tokenizer, compute_metrics=compute_metrics)
+    # Optimize evaluation performance with larger batch size and other settings
+    eval_batch_size = 64 if torch.cuda.is_available() else 32
+    training_args = TrainingArguments(
+        output_dir="./eval_output",  # Temporary directory
+        per_device_eval_batch_size=eval_batch_size,
+        fp16=torch.cuda.is_available(),  # Use mixed precision on GPU
+        dataloader_num_workers=0,  # Avoid multiprocessing issues in Gradio
+        report_to="none",  # Don't report to any service
+        disable_tqdm=False,  # Show progress
+    )
+    
+    data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+    
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        tokenizer=tokenizer,
+        data_collator=data_collator,
+        compute_metrics=compute_metrics,
+    )
     
     print("Model and dataset loaded successfully!")
     return "Model and dataset loaded successfully!"
@@ -119,16 +145,29 @@ def classify_prompt(prompt: str) -> tuple[str, str]:
     return result_text, label
 
 
-def evaluate_test_set(progress=gr.Progress()) -> str:
-    """Evaluate the model on the test dataset and return metrics."""
+def evaluate_test_set(max_samples: int = None, progress=gr.Progress()) -> str:
+    """Evaluate the model on the test dataset and return metrics.
+    
+    Args:
+        max_samples: Maximum number of samples to evaluate. If None, evaluates on full dataset.
+    """
     if trainer is None or test_tokenized is None:
         return "⚠️ Error: Model or test dataset not loaded."
+    
+    # Limit dataset size if specified
+    eval_dataset = test_tokenized
+    if max_samples is not None and max_samples > 0:
+        max_samples = min(max_samples, len(test_tokenized))
+        eval_dataset = test_tokenized.select(range(max_samples))
+        print(f"Evaluating on {max_samples} samples (out of {len(test_tokenized)} total)")
+    else:
+        print(f"Evaluating on full test set ({len(test_tokenized)} samples)")
     
     # Ensure tqdm is enabled for progress tracking
     trainer.args.disable_tqdm = False
     
     # Calculate total steps for progress tracking
-    total_samples = len(test_tokenized)
+    total_samples = len(eval_dataset)
     batch_size = trainer.args.per_device_eval_batch_size
     num_devices = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
     total_batches = (total_samples + batch_size * num_devices - 1) // (batch_size * num_devices)
@@ -162,7 +201,7 @@ def evaluate_test_set(progress=gr.Progress()) -> str:
     
     try:
         # Run evaluation - tqdm progress will be shown in console and Gradio should track it
-        results = trainer.evaluate(eval_dataset=test_tokenized)
+        results = trainer.evaluate(eval_dataset=eval_dataset)
         progress(1.0, desc="✅ Evaluation complete!")
     finally:
         # Remove the callback
@@ -170,6 +209,12 @@ def evaluate_test_set(progress=gr.Progress()) -> str:
     
     # Format results
     output = "## Test Set Evaluation Results\n\n"
+    
+    # Show dataset size info
+    if max_samples is not None and max_samples < len(test_tokenized):
+        output += f"**Note:** Evaluated on {max_samples} samples (out of {len(test_tokenized)} total)\n\n"
+    else:
+        output += f"**Note:** Evaluated on full test set ({len(test_tokenized)} samples)\n\n"
     
     # Main metrics
     output += "### Classification Metrics\n\n"
@@ -373,8 +418,17 @@ with app:
         
         # Tab 2: Test Set Evaluation
         with gr.Tab("📊 Evaluate Test Set"):
-            gr.Markdown("### Evaluate the model on the full test dataset")
+            gr.Markdown("### Evaluate the model on the test dataset")
             gr.Markdown("**Note:** Progress percentage will be shown during evaluation.")
+            gr.Markdown("**Tip:** Limit the number of samples for faster evaluation during testing.")
+            
+            max_samples_input = gr.Number(
+                label="Maximum samples to evaluate (leave empty for full dataset)",
+                value=None,
+                minimum=1,
+                precision=0,
+                info="Set a limit to evaluate faster. Leave empty to evaluate on the full dataset."
+            )
             
             eval_btn = gr.Button(
                 "Run Evaluation", 
@@ -383,9 +437,10 @@ with app:
             )
             eval_output = gr.Markdown(label="Evaluation Results")
             
-            def run_evaluation():
+            def run_evaluation(max_samples):
                 """Run evaluation and return result."""
-                result = evaluate_test_set()
+                max_samples_int = int(max_samples) if max_samples is not None and max_samples > 0 else None
+                result = evaluate_test_set(max_samples=max_samples_int)
                 return result
             
             def enable_button():
@@ -397,6 +452,7 @@ with app:
                 outputs=eval_btn
             ).then(
                 fn=run_evaluation,
+                inputs=max_samples_input,
                 outputs=eval_output
             ).then(
                 fn=enable_button,
